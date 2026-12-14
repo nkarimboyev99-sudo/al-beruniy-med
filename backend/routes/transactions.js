@@ -178,11 +178,12 @@ async function ensureAccountingSync(creatorId = null) {
         const activeDiagnosisIds = activeDiagnoses.map(d => d._id);
 
         const deleteQuery = [];
+        // excluded: true bo'lgan yozuvlar audit uchun saqlanadi (o'chirilmaydi)
         if (activePatientIds.length > 0) {
-            deleteQuery.push({ patient: { $exists: true, $ne: null, $nin: activePatientIds } });
+            deleteQuery.push({ excluded: { $ne: true }, patient: { $exists: true, $ne: null, $nin: activePatientIds } });
         }
         if (activeDiagnosisIds.length > 0) {
-            deleteQuery.push({ patientDiagnosis: { $exists: true, $ne: null, $nin: activeDiagnosisIds } });
+            deleteQuery.push({ excluded: { $ne: true }, patientDiagnosis: { $exists: true, $ne: null, $nin: activeDiagnosisIds } });
         }
         if (deleteQuery.length > 0) {
             await Transaction.deleteMany({ $or: deleteQuery });
@@ -272,9 +273,11 @@ async function ensureAccountingSync(creatorId = null) {
 async function buildAccountingEntries(filter, creatorId = null) {
     await ensureAccountingSync(creatorId);
 
-    const transactions = await Transaction.find(filter)
+    // DIQQAT: patientDiagnosis ni populate qilmaymiz! Uning ichida katta "diagnosisPrices"
+    // ro'yxati bor edi va javob 48+ MB bo'lib, hisobot sahifasini 80-100 soniya sekinlashtirardi.
+    // Deduplikatsiya uchun faqat patientDiagnosis ObjectId ning o'zi yetarli.
+    const transactions = await Transaction.find({ ...filter, excluded: { $ne: true } })
         .populate('patient', 'fullName')
-        .populate('patientDiagnosis', 'diagnosisName totalAmount diagnosisPrices discount discountPercent paymentMethod createdAt')
         .populate('medicine', 'name')
         .populate('createdBy', 'fullName')
         .sort({ date: -1 })
@@ -480,6 +483,194 @@ router.post('/cleanup-duplicates', auth, adminOnly, async (req, res) => {
         res.json({ message: 'Keraksiz takroriy bemorlar va unga bog\'liq tranzaksiyalar muvaffaqiyatli tozalandi.' });
     } catch (error) {
         console.error('Cleanup duplicates error:', error);
+        res.status(500).json({ message: 'Server xatosi' });
+    }
+});
+
+// ===== Xavfsiz dublikat analiz tekshiruvi va tozalash =====
+// Bir xil bemor + bir xil analiz nomi + bir xil summa + bir xil kun, qisqa vaqt ichida
+// (standart 10 daqiqa) takror yaratilgan PatientDiagnosis yozuvlarini topadi.
+// Tozalashda ma'lumot O'CHIRILMAYDI: dublikat analiz "isActive: false" qilinadi,
+// uning moliya yozuvi esa "excluded: true" belgilanadi (hisobotdan chiqadi, bazada qoladi).
+const DUP_DEFAULT_MAX_SPAN_MINUTES = 10;
+const normalizeDupName = (value) => (value || '').toString().trim().replace(/\s+/g, ' ').toLowerCase();
+const dupDayKey = (value) => {
+    if (!value) return 'invalid';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return 'invalid';
+    return d.toISOString().slice(0, 10);
+};
+
+async function collectDuplicateDiagnoses(maxSpanMinutesInput) {
+    const maxSpanMinutes = Math.min(Math.max(Number(maxSpanMinutesInput) || DUP_DEFAULT_MAX_SPAN_MINUTES, 1), 24 * 60);
+    const maxSpanMs = maxSpanMinutes * 60 * 1000;
+
+    const diagnoses = await PatientDiagnosis.find({ isActive: true })
+        .select('patient diagnosisName totalAmount createdAt results.savedAt results.isConfirmed')
+        .lean();
+
+    const groups = new Map();
+    diagnoses.forEach(d => {
+        if (!d.patient) return;
+        const key = [String(d.patient), normalizeDupName(d.diagnosisName), Number(d.totalAmount) || 0, dupDayKey(d.createdAt)].join('|');
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(d);
+    });
+
+    const groupsOut = [];
+    const skippedGroups = [];
+    const duplicateIds = [];
+
+    groups.forEach(list => {
+        if (list.length < 2) return;
+        const sorted = [...list].sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+        const spanMs = new Date(sorted[sorted.length - 1].createdAt || 0) - new Date(sorted[0].createdAt || 0);
+        // Uzoq oraliq (masalan, bir necha soat) — haqiqiy takror tashrif bo'lishi mumkin, tegilmaydi
+        if (spanMs > maxSpanMs) return;
+
+        const withResults = sorted.filter(d => d.results && d.results.savedAt);
+        // Bir nechta nusxada natijalar bo'lsa, natijalarni yo'qotib qo'ymaslik uchun tegilmaydi
+        if (withResults.length > 1) {
+            skippedGroups.push({
+                patient: String(sorted[0].patient),
+                diagnosisName: sorted[0].diagnosisName || '',
+                amount: Number(sorted[0].totalAmount) || 0,
+                day: dupDayKey(sorted[0].createdAt),
+                count: sorted.length,
+                reason: 'bir nechta nusxada natijalar bor'
+            });
+            return;
+        }
+
+        const keeper = withResults.length === 1 ? withResults[0] : sorted[0];
+        const duplicates = sorted.filter(d => String(d._id) !== String(keeper._id));
+        duplicates.forEach(d => duplicateIds.push(d._id));
+
+        groupsOut.push({
+            patient: String(keeper.patient),
+            diagnosisName: keeper.diagnosisName || '',
+            amount: Number(keeper.totalAmount) || 0,
+            day: dupDayKey(keeper.createdAt),
+            count: sorted.length,
+            spanSeconds: Math.round(spanMs / 1000),
+            keeperId: String(keeper._id),
+            keeperHasResults: !!(keeper.results && keeper.results.savedAt),
+            duplicateIds: duplicates.map(d => String(d._id))
+        });
+    });
+
+    let txStats = { count: 0, incomeSum: 0 };
+    if (duplicateIds.length > 0) {
+        const agg = await Transaction.aggregate([
+            { $match: { patientDiagnosis: { $in: duplicateIds }, excluded: { $ne: true } } },
+            {
+                $group: {
+                    _id: null,
+                    count: { $sum: 1 },
+                    incomeSum: { $sum: { $cond: [{ $eq: ['$type', 'income'] }, '$amount', 0] } }
+                }
+            }
+        ]);
+        if (agg[0]) txStats = { count: agg[0].count || 0, incomeSum: agg[0].incomeSum || 0 };
+    }
+
+    const expectedExcludedSum = groupsOut.reduce((s, g) => s + (g.count - 1) * g.amount, 0);
+
+    return {
+        maxSpanMinutes,
+        activeDiagnosesScanned: diagnoses.length,
+        groupsCount: groupsOut.length,
+        skippedGroups,
+        duplicateIds,
+        groups: groupsOut,
+        txStats,
+        expectedExcludedSum
+    };
+}
+
+function formatDuplicateReport(data) {
+    const groups = [...data.groups]
+        .sort((a, b) => (b.count - 1) * b.amount - (a.count - 1) * a.amount)
+        .slice(0, 400)
+        .map(g => ({
+            patient: g.patient,
+            diagnosisName: g.diagnosisName,
+            amount: g.amount,
+            day: g.day,
+            count: g.count,
+            spanSeconds: g.spanSeconds,
+            keeperId: g.keeperId,
+            keeperHasResults: g.keeperHasResults,
+            duplicateIdsCount: g.duplicateIds.length
+        }));
+
+    return {
+        generatedAt: new Date().toISOString(),
+        maxSpanMinutes: data.maxSpanMinutes,
+        activeDiagnosesScanned: data.activeDiagnosesScanned,
+        groupsCount: data.groupsCount,
+        skippedGroupsCount: data.skippedGroups.length,
+        skippedGroups: data.skippedGroups.slice(0, 50),
+        duplicateRecordsCount: data.duplicateIds.length,
+        expectedExcludedSum: data.expectedExcludedSum,
+        transactionsToExclude: data.txStats.count,
+        transactionsExcludedSum: data.txStats.incomeSum,
+        groups
+    };
+}
+
+// Faqat tekshirish (hech narsani o'zgartirmaydi)
+router.get('/duplicate-diagnoses', auth, adminOnly, async (req, res) => {
+    try {
+        const data = await collectDuplicateDiagnoses(req.query.maxSpanMinutes);
+        res.json({ dryRun: true, ...formatDuplicateReport(data) });
+    } catch (error) {
+        console.error('Duplicate diagnoses report error:', error);
+        res.status(500).json({ message: 'Server xatosi' });
+    }
+});
+
+// Tozalash: confirm=1 bo'lmasa faqat hisobot qaytaradi (hech narsa o'zgarmaydi)
+router.post('/cleanup-duplicate-diagnoses', auth, adminOnly, async (req, res) => {
+    try {
+        const confirm = req.query.confirm === '1' || req.query.confirm === 'true' || req.body?.confirm === true;
+        const maxSpanMinutes = req.query.maxSpanMinutes ?? req.body?.maxSpanMinutes;
+        const data = await collectDuplicateDiagnoses(maxSpanMinutes);
+        const report = formatDuplicateReport(data);
+
+        if (!confirm) {
+            return res.json({
+                dryRun: true,
+                message: 'Hech narsa o\'zgartirilmadi. Tozalash uchun confirm=1 bilan qayta yuboring.',
+                ...report
+            });
+        }
+
+        if (data.duplicateIds.length === 0) {
+            return res.json({ dryRun: false, message: 'Dublikat yozuvlar topilmadi.', ...report });
+        }
+
+        const now = new Date();
+        const pdResult = await PatientDiagnosis.updateMany(
+            { _id: { $in: data.duplicateIds } },
+            { $set: { isActive: false } }
+        );
+
+        // Tranzaksiyalar o'chirilmaydi — excluded belgilanadi va hisobotlarda ko'rinmaydi
+        const txResult = await Transaction.updateMany(
+            { patientDiagnosis: { $in: data.duplicateIds }, excluded: { $ne: true } },
+            { $set: { excluded: true, excludedReason: 'duplicate-diagnosis', excludedAt: now } }
+        );
+
+        res.json({
+            dryRun: false,
+            message: `${pdResult.modifiedCount} ta dublikat analiz nofaol qilindi, ${txResult.modifiedCount} ta moliya yozuvi hisobotdan chiqarildi. Ma'lumot o'chirilmadi.`,
+            deactivatedDiagnoses: pdResult.modifiedCount,
+            excludedTransactions: txResult.modifiedCount,
+            ...report
+        });
+    } catch (error) {
+        console.error('Cleanup duplicate diagnoses error:', error);
         res.status(500).json({ message: 'Server xatosi' });
     }
 });

@@ -49,6 +49,17 @@ const transactionSchema = new mongoose.Schema({
     date: {
         type: Date,
         default: Date.now
+    },
+    // Dublikat deb topilgan yozuvlar o'chirilmaydi, faqat hisobotdan chiqariladi (audit uchun saqlanadi)
+    excluded: {
+        type: Boolean,
+        default: false
+    },
+    excludedReason: {
+        type: String
+    },
+    excludedAt: {
+        type: Date
     }
 }, {
     timestamps: true
