@@ -235,7 +235,7 @@ function Accounting() {
     const periodStats = useMemo(() => {
         const now = new Date()
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-        const weekAgo = new Date(todayStart.getTime() - 7 * 24 * 60 * 60 * 1000)
+        const weekAgo = new Date(todayStart.getTime() - 6 * 24 * 60 * 60 * 1000)
         const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
         const yearStart = new Date(now.getFullYear(), 0, 1)
         const calcStats = (filtered) => ({
@@ -250,9 +250,9 @@ function Accounting() {
         }
         return {
             daily: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td.getTime() === todayStart.getTime() })),
-            weekly: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td >= weekAgo })),
-            monthly: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td >= monthStart })),
-            yearly: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td >= yearStart }))
+            weekly: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td >= weekAgo && td <= todayStart })),
+            monthly: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td >= monthStart && td <= todayStart })),
+            yearly: calcStats(transactions.filter(t => { const td = getTransactionDate(t); return td && td >= yearStart && td <= todayStart }))
         }
     }, [transactions])
 
