@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const Transaction = require('../models/Transaction');
 const Patient = require('../models/Patient');
 const { auth, adminOnly, doctorOrAdmin } = require('../middleware/auth');
@@ -500,13 +501,26 @@ const dupDayKey = (value) => {
     if (Number.isNaN(d.getTime())) return 'invalid';
     return d.toISOString().slice(0, 10);
 };
+// Natijalar mazmunining barmoq izi (faqat mazmun, vaqt emas) — nusxalar bir xilmi aniqlash uchun
+const resultsFingerprint = (results) => {
+    if (!results || !results.savedAt) return null;
+    const payload = JSON.stringify({
+        title: results.title || '',
+        columns: (results.columns || []).map(c => ({ id: c.id || '', name: c.name || '' })),
+        rows: (results.rows || []).map(r => r.values),
+        conclusion: results.conclusion || ''
+    });
+    return crypto.createHash('sha1').update(payload).digest('hex');
+};
 
 async function collectDuplicateDiagnoses(maxSpanMinutesInput) {
     const maxSpanMinutes = Math.min(Math.max(Number(maxSpanMinutesInput) || DUP_DEFAULT_MAX_SPAN_MINUTES, 1), 24 * 60);
     const maxSpanMs = maxSpanMinutes * 60 * 1000;
 
+    // Og'ir "results" maydonini barcha yozuvlar uchun yuklamaymiz — faqat guruhlarga tushgan
+    // yozuvlar uchun keyinroq alohida o'qiymiz.
     const diagnoses = await PatientDiagnosis.find({ isActive: true })
-        .select('patient diagnosisName totalAmount createdAt results.savedAt results.isConfirmed')
+        .select('patient diagnosisName totalAmount createdAt isActive')
         .lean();
 
     const groups = new Map();
@@ -517,45 +531,85 @@ async function collectDuplicateDiagnoses(maxSpanMinutesInput) {
         groups.get(key).push(d);
     });
 
-    const groupsOut = [];
-    const skippedGroups = [];
-    const duplicateIds = [];
-
+    // 1-bosqich: vaqt oralig'i bo'yicha dublikat ehtimoli bor guruhlarni ajratamiz
+    const candidates = [];
     groups.forEach(list => {
         if (list.length < 2) return;
         const sorted = [...list].sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
         const spanMs = new Date(sorted[sorted.length - 1].createdAt || 0) - new Date(sorted[0].createdAt || 0);
         // Uzoq oraliq (masalan, bir necha soat) — haqiqiy takror tashrif bo'lishi mumkin, tegilmaydi
         if (spanMs > maxSpanMs) return;
+        candidates.push({ sorted, spanMs });
+    });
 
-        const withResults = sorted.filter(d => d.results && d.results.savedAt);
-        // Bir nechta nusxada natijalar bo'lsa, natijalarni yo'qotib qo'ymaslik uchun tegilmaydi
+    // 2-bosqich: faqat shu guruhlardagi natijalarni o'qiymiz
+    const candidateIds = [];
+    candidates.forEach(({ sorted }) => sorted.forEach(d => candidateIds.push(d._id)));
+    const resultsMap = new Map();
+    if (candidateIds.length > 0) {
+        const resDocs = await PatientDiagnosis.find({ _id: { $in: candidateIds } })
+            .select('results.title results.columns.id results.columns.name results.rows.values results.conclusion results.savedAt results.isConfirmed')
+            .lean();
+        resDocs.forEach(d => resultsMap.set(String(d._id), d.results || null));
+    }
+
+    const groupsOut = [];
+    const skippedGroups = [];
+    const duplicateIds = [];
+
+    candidates.forEach(({ sorted, spanMs }) => {
+        const copies = sorted.map(d => {
+            const results = resultsMap.get(String(d._id)) || null;
+            return { doc: d, results, fingerprint: resultsFingerprint(results) };
+        });
+
+        const withResults = copies.filter(c => c.fingerprint);
+        // Natijalar bir nechta nusxada bo'lsa, ular bir xilmi tekshiramiz.
+        // Bir xil bo'lsa — xavfsiz, bittasini qoldirib qolganini nofaol qilish mumkin.
+        // Farq qilsa — natijani yo'qotmaslik uchun guruhga tegilmaydi.
         if (withResults.length > 1) {
-            skippedGroups.push({
-                patient: String(sorted[0].patient),
-                diagnosisName: sorted[0].diagnosisName || '',
-                amount: Number(sorted[0].totalAmount) || 0,
-                day: dupDayKey(sorted[0].createdAt),
-                count: sorted.length,
-                reason: 'bir nechta nusxada natijalar bor'
-            });
-            return;
+            const uniqueFingerprints = new Set(withResults.map(c => c.fingerprint));
+            if (uniqueFingerprints.size > 1) {
+                skippedGroups.push({
+                    patient: String(sorted[0].patient),
+                    diagnosisName: sorted[0].diagnosisName || '',
+                    amount: Number(sorted[0].totalAmount) || 0,
+                    day: dupDayKey(sorted[0].createdAt),
+                    count: sorted.length,
+                    reason: 'nusxalardagi natijalar bir xil emas'
+                });
+                return;
+            }
         }
 
-        const keeper = withResults.length === 1 ? withResults[0] : sorted[0];
-        const duplicates = sorted.filter(d => String(d._id) !== String(keeper._id));
-        duplicates.forEach(d => duplicateIds.push(d._id));
+        let keeper;
+        let resultsMode = 'none';
+        if (withResults.length === 0) {
+            keeper = copies[0];
+        } else if (withResults.length === 1) {
+            keeper = withResults[0];
+            resultsMode = 'single';
+        } else {
+            // Hammasida natija bor va natijalar bir xil — tasdiqlanganini yoki eng eskisini qoldiramiz
+            keeper = withResults.find(c => c.results && c.results.isConfirmed === true) || withResults[0];
+            resultsMode = 'identical';
+        }
+
+        const duplicates = copies.filter(c => String(c.doc._id) !== String(keeper.doc._id));
+        duplicates.forEach(c => duplicateIds.push(c.doc._id));
 
         groupsOut.push({
-            patient: String(keeper.patient),
-            diagnosisName: keeper.diagnosisName || '',
-            amount: Number(keeper.totalAmount) || 0,
-            day: dupDayKey(keeper.createdAt),
-            count: sorted.length,
+            patient: String(keeper.doc.patient),
+            diagnosisName: keeper.doc.diagnosisName || '',
+            amount: Number(keeper.doc.totalAmount) || 0,
+            day: dupDayKey(keeper.doc.createdAt),
+            count: copies.length,
             spanSeconds: Math.round(spanMs / 1000),
-            keeperId: String(keeper._id),
-            keeperHasResults: !!(keeper.results && keeper.results.savedAt),
-            duplicateIds: duplicates.map(d => String(d._id))
+            keeperId: String(keeper.doc._id),
+            keeperHasResults: !!keeper.fingerprint,
+            resultsMode,
+            resultsCopies: withResults.length,
+            duplicateIds: duplicates.map(c => String(c.doc._id))
         });
     });
 
@@ -601,8 +655,15 @@ function formatDuplicateReport(data) {
             spanSeconds: g.spanSeconds,
             keeperId: g.keeperId,
             keeperHasResults: g.keeperHasResults,
+            resultsMode: g.resultsMode,
+            resultsCopies: g.resultsCopies,
             duplicateIdsCount: g.duplicateIds.length
         }));
+
+    const resultsSummary = { none: 0, single: 0, identical: 0 };
+    data.groups.forEach(g => {
+        if (resultsSummary[g.resultsMode] !== undefined) resultsSummary[g.resultsMode] += 1;
+    });
 
     return {
         generatedAt: new Date().toISOString(),
@@ -615,6 +676,7 @@ function formatDuplicateReport(data) {
         expectedExcludedSum: data.expectedExcludedSum,
         transactionsToExclude: data.txStats.count,
         transactionsExcludedSum: data.txStats.incomeSum,
+        resultsSummary,
         groups
     };
 }
