@@ -15,6 +15,7 @@ function RegistratorPatients() {
     const navigate = useNavigate()
     const [patients, setPatients] = useState([])
     const [loading, setLoading] = useState(true)
+    const [submitting, setSubmitting] = useState(false)
     const [searchTerm, setSearchTerm] = useState('')
     const [dateFilter, setDateFilter] = useState('all')
     const [statusFilter, setStatusFilter] = useState('all')
@@ -965,6 +966,8 @@ function RegistratorPatients() {
 
     const handleSubmit = async (e) => {
         e.preventDefault()
+        if (submitting) return
+        setSubmitting(true)
         setError('')
         setSuccess('')
         try {
@@ -985,6 +988,8 @@ function RegistratorPatients() {
             }
         } catch (e) {
             setError('Server bilan aloqa yo\'q')
+        } finally {
+            setSubmitting(false)
         }
     }
 
@@ -1467,7 +1472,7 @@ function RegistratorPatients() {
                                 <button type="button" className="pe-btn pe-btn-cancel" onClick={() => { setShowModal(false); resetForm() }}>
                                     Bekor qilish
                                 </button>
-                                <button type="submit" className="pe-btn pe-btn-save">
+                                <button type="submit" className="pe-btn pe-btn-save" disabled={submitting}>
                                     <Save size={16} />
                                     {editingPatient ? 'Saqlash' : "Qo'shish"}
                                 </button>

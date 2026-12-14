@@ -2305,6 +2305,7 @@ function PatientManagement({ readOnly = false }) {
     // Submit diagnosis
     const handleDiagnosisSubmit = async (e) => {
         e.preventDefault()
+        if (savingDiagnosis) return
         setDiagnosisError('')
         setDiagnosisSuccess('')
 
