@@ -1,6 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
+const compression = require('compression');
 const path = require('path');
 require('dotenv').config();
 
@@ -68,6 +69,10 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
+
+// Katta JSON javoblarni (masalan, hisob-kitob ro'yxati ~5 MB) gzip bilan siqamiz.
+// Bu internet uzatish vaqtini bir necha barobar kamaytiradi.
+app.use(compression());
 
 app.use((req, res, next) => {
     const origin = req.headers.origin;
