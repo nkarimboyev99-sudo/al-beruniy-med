@@ -54,9 +54,8 @@ const addResultValue = (target, key, value) => {
 
 // Narx faqat tanlangan kategoriya (analiz turi) bo'yicha hisoblanadi.
 // Bitta PatientDiagnosis bir nechta kategoriyadagi analizlarni o'z ichiga olishi mumkin;
-// Jurnalda har bir tabda umumiy summa emas, faqat shu tabga tegishli qismi ko'rinadi.
-// Chegirma kategoriyalar bo'yicha proportsional bo'linadi, shuning uchun tablar
-// yig'indisi chekdagi umumiy to'lovga teng bo'lib qoladi.
+// Jurnalda har bir tabda umumiy summa emas, faqat shu tabga tegishli narx ko'rinadi.
+// Chegirma berilgan bo'lsa chegirmali narx, bo'lmasa analizning asl narxi ko'rsatiladi.
 const toMoneyNumber = (value) => {
     const n = Number(value);
     return Number.isFinite(n) ? n : 0;
@@ -75,6 +74,9 @@ const getCategorySubtotal = (pd, categoryId, categoryName) => {
         .reduce((sum, dp) => sum + Math.max(0, toMoneyNumber(dp.price)), 0);
 };
 
+const getDiscountPercent = (pd) => Math.min(100, Math.max(0, toMoneyNumber(pd.discountPercent)));
+const getFixedDiscount = (pd) => Math.max(0, toMoneyNumber(pd.discount));
+
 const getCategoryPrice = (pd, categoryId, categoryName) => {
     const payable = getDiagnosisPaymentAmount(pd);
     if (!categoryId) return payable;
@@ -82,15 +84,23 @@ const getCategoryPrice = (pd, categoryId, categoryName) => {
     const allSubtotal = getDiagnosisSubtotal(pd);
     const categorySubtotal = getCategorySubtotal(pd, categoryId, categoryName);
 
-    // Narxlar bo'linmasi bo'lmagan eski yozuvlarda bo'lishning iloji yo'q — jami summa qoladi
-    if (allSubtotal <= 0 || categorySubtotal <= 0) return payable;
+    // Kategoriya narxi saqlanmagan bo'lsa: boshqa narxlar ham yo'q bo'lsa jami summani ko'rsatamiz
+    if (categorySubtotal <= 0) return allSubtotal <= 0 ? payable : 0;
 
-    // Faqat HAQIQIY chegirma (jami analizlar yig'indisidan kichik bo'lsa) proportsional taqsimlanadi.
-    // Jami kattaroq bo'lsa (dorilar yoki boshqa qo'shimchalar), ular analiz narxiga qo'shilmaydi.
-    const discountAmount = Math.max(0, allSubtotal - payable);
-    if (discountAmount <= 0) return categorySubtotal;
+    // Chegirma berilgan bo'lsa chegirmali narx
+    const percent = getDiscountPercent(pd);
+    if (percent > 0) {
+        return Math.max(0, Math.round(categorySubtotal * (100 - percent) / 100));
+    }
 
-    return Math.max(0, categorySubtotal - Math.round(discountAmount * categorySubtotal / allSubtotal));
+    const fixedDiscount = getFixedDiscount(pd);
+    if (fixedDiscount > 0 && allSubtotal > 0) {
+        const share = Math.min(categorySubtotal, Math.round(fixedDiscount * categorySubtotal / allSubtotal));
+        return Math.max(0, categorySubtotal - share);
+    }
+
+    // Chegirma yo'q bo'lsa asl narx
+    return categorySubtotal;
 };
 
 // Jurnalda bitta tab narxi tahrirlanganda faqat shu kategoriyaga tegishli
@@ -102,40 +112,52 @@ const applyCategoryPriceEdit = (pd, categoryId, categoryName, targetCategoryPric
         .map((dp, idx) => (priceMatchesCategory(dp, categoryId, categoryName) ? idx : -1))
         .filter(idx => idx >= 0);
 
-    const allSubtotalBefore = getDiagnosisSubtotal(pd);
-    const categorySubtotalBefore = matchingIndexes.reduce(
-        (sum, idx) => sum + Math.max(0, toMoneyNumber(priceEntries[idx].price)), 0
-    );
-
     // Kategoriya bo'yicha narx bo'linmasi yo'q — eski xatti-harakat (umumiy summani yozish)
-    if (!categoryId || matchingIndexes.length === 0 || allSubtotalBefore <= 0 || categorySubtotalBefore <= 0) {
+    if (!categoryId || matchingIndexes.length === 0) {
         pd.totalAmount = target;
         return;
     }
 
     const payableBefore = getDiagnosisPaymentAmount(pd);
-    const categoryPayableBefore = getCategoryPrice(pd, categoryId, categoryName);
-    const deltaPayable = target - categoryPayableBefore;
-    if (deltaPayable === 0) return;
+    const allSubtotalBefore = getDiagnosisSubtotal(pd);
+    const categorySubtotalBefore = matchingIndexes.reduce(
+        (sum, idx) => sum + Math.max(0, toMoneyNumber(priceEntries[idx].price)), 0
+    );
+    const displayBefore = getCategoryPrice(pd, categoryId, categoryName);
+    const displayDelta = target - displayBefore;
+    if (displayDelta === 0) return;
 
-    const effectiveDiscountRate = Math.min(0.95, Math.max(0, 1 - (payableBefore / allSubtotalBefore)));
-    const deltaGross = Math.round(deltaPayable / (1 - effectiveDiscountRate));
+    // Ko'rinadigan (chegirmali) narx farqini gross narxga aylantiramiz
+    let grossFactor = 1;
+    const percent = getDiscountPercent(pd);
+    if (percent > 0) {
+        grossFactor = (100 - percent) / 100;
+    } else {
+        const fixedDiscount = getFixedDiscount(pd);
+        if (fixedDiscount > 0 && allSubtotalBefore > 0) {
+            grossFactor = Math.max(0.01, 1 - fixedDiscount / allSubtotalBefore);
+        }
+    }
+    const deltaGross = grossFactor > 0 ? Math.round(displayDelta / grossFactor) : displayDelta;
 
-    let remainingGross = deltaGross;
+    let remaining = deltaGross;
     matchingIndexes.forEach((entryIdx, pos) => {
         const entry = priceEntries[entryIdx];
         const currentPrice = Math.max(0, toMoneyNumber(entry.price));
         let share;
-        if (pos === matchingIndexes.length - 1) {
-            share = remainingGross;
+        if (categorySubtotalBefore <= 0) {
+            // Narxlar 0 bo'lsa butun farqni bitta yozuvga qo'yamiz
+            share = pos === 0 ? remaining : 0;
+        } else if (pos === matchingIndexes.length - 1) {
+            share = remaining;
         } else {
             share = Math.round(deltaGross * currentPrice / categorySubtotalBefore);
-            remainingGross -= share;
         }
+        remaining -= share;
         entry.price = Math.max(0, currentPrice + share);
     });
 
-    pd.totalAmount = Math.max(0, payableBefore + deltaPayable);
+    pd.totalAmount = Math.max(0, payableBefore + displayDelta);
     pd.markModified('diagnosisPrices');
 };
 
