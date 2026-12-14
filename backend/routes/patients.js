@@ -60,6 +60,10 @@ router.get('/', auth, doctorOrAdmin, async (req, res) => {
         const total = await Patient.countDocuments(match);
 
         let patientQuery = Patient.find(match)
+            // Ro'yxat uchun og'ir laboratoriya natijalari (diagnoses[].results) kerak emas.
+            // Ular faqat bitta bemorni ochganda (GET /:id) qaytariladi. Bu javob hajmini va
+            // sahifa yuklanish vaqtini keskin kamaytiradi; ma'lumot o'chmaydi.
+            .select('-diagnoses.results')
             .populate('registeredBy', 'fullName')
             .populate('diagnoses.diagnosis')
             .populate('diagnoses.medicines')

@@ -108,7 +108,10 @@ app.get('/api/health', (req, res) => {
     res.status(dbState === 'connected' ? 200 : 503).json({
         status: dbState === 'connected' ? 'OK' : 'DEGRADED',
         message: 'Al Beruniy Med API is running',
-        database: dbState
+        database: dbState,
+        commit: process.env.RENDER_GIT_COMMIT || null,
+        branch: process.env.RENDER_GIT_BRANCH || null,
+        uptimeSec: Math.round(process.uptime())
     });
 });
 
