@@ -77,14 +77,60 @@ const getCategorySubtotal = (pd, categoryId, categoryName) => {
 const getDiscountPercent = (pd) => Math.min(100, Math.max(0, toMoneyNumber(pd.discountPercent)));
 const getFixedDiscount = (pd) => Math.max(0, toMoneyNumber(pd.discount));
 
-const getCategoryPrice = (pd, categoryId, categoryName) => {
+// Natijalarda ko'ringan, lekin narxi saqlanmagan analizlar uchun joriy narxlar
+const buildCurrentPriceLookup = (categoryDiagnoses = []) => {
+    const byId = new Map();
+    const byName = new Map();
+    categoryDiagnoses.forEach(d => {
+        const price = Math.max(0, toMoneyNumber(d.price));
+        if (d._id) byId.set(toId(d._id), price);
+        if (d.name) byName.set(normalizeText(d.name), price);
+    });
+    return { byId, byName };
+};
+
+const getFallbackCategorySubtotal = (pd, lookup, categoryId, categoryName) => {
+    if (!lookup || !categoryId) return 0;
+    const seen = new Set();
+    let sum = 0;
+    const add = (diagnosisId, name) => {
+        const id = toId(diagnosisId);
+        const key = id || normalizeText(name);
+        if (!key || seen.has(key)) return;
+        let price;
+        if (id && lookup.byId.has(id)) price = lookup.byId.get(id);
+        else if (name && lookup.byName.has(normalizeText(name))) price = lookup.byName.get(normalizeText(name));
+        if (price === undefined) return;
+        seen.add(key);
+        sum += price;
+    };
+
+    const columns = Array.isArray(pd.results?.columns) ? pd.results.columns : [];
+    const idName = columns[0]?.id || 'col_1';
+    (pd.results?.rows || []).forEach(row => {
+        const values = row.values || {};
+        if (!rowMatchesCategory(values, categoryId, categoryName)) return;
+        add(values._diagnosisId, values[idName]);
+    });
+
+    const mainDiagnosis = pd.diagnosis;
+    if (mainDiagnosis && toId(mainDiagnosis.category) === categoryId) {
+        add(mainDiagnosis._id, mainDiagnosis.name);
+    }
+
+    return sum;
+};
+
+const getCategoryPrice = (pd, categoryId, categoryName, fallbackSubtotal = 0) => {
     const payable = getDiagnosisPaymentAmount(pd);
     if (!categoryId) return payable;
 
     const allSubtotal = getDiagnosisSubtotal(pd);
-    const categorySubtotal = getCategorySubtotal(pd, categoryId, categoryName);
+    const savedSubtotal = getCategorySubtotal(pd, categoryId, categoryName);
+    // Saqlangan narx bo'lmasa, natijalar bo'yicha joriy narxdan foydalanamiz
+    const categorySubtotal = savedSubtotal > 0 ? savedSubtotal : Math.max(0, toMoneyNumber(fallbackSubtotal));
 
-    // Kategoriya narxi saqlanmagan bo'lsa: boshqa narxlar ham yo'q bo'lsa jami summani ko'rsatamiz
+    // Kategoriya narxi aniqlanmasa: boshqa narxlar ham yo'q bo'lsa jami summani ko'rsatamiz
     if (categorySubtotal <= 0) return allSubtotal <= 0 ? payable : 0;
 
     // Chegirma berilgan bo'lsa chegirmali narx
@@ -105,7 +151,7 @@ const getCategoryPrice = (pd, categoryId, categoryName) => {
 
 // Jurnalda bitta tab narxi tahrirlanganda faqat shu kategoriyaga tegishli
 // diagnosisPrices yozuvlari o'zgartiriladi, umumiy summa farq miqdoriga yangilanadi.
-const applyCategoryPriceEdit = (pd, categoryId, categoryName, targetCategoryPrice) => {
+const applyCategoryPriceEdit = (pd, categoryId, categoryName, targetCategoryPrice, fallbackSubtotal = 0) => {
     const target = Math.max(0, toMoneyNumber(targetCategoryPrice));
     const priceEntries = Array.isArray(pd.diagnosisPrices) ? pd.diagnosisPrices : [];
     const matchingIndexes = priceEntries
@@ -123,11 +169,11 @@ const applyCategoryPriceEdit = (pd, categoryId, categoryName, targetCategoryPric
     const categorySubtotalBefore = matchingIndexes.reduce(
         (sum, idx) => sum + Math.max(0, toMoneyNumber(priceEntries[idx].price)), 0
     );
-    const displayBefore = getCategoryPrice(pd, categoryId, categoryName);
+    const displayBefore = getCategoryPrice(pd, categoryId, categoryName, fallbackSubtotal);
     const displayDelta = target - displayBefore;
     if (displayDelta === 0) return;
 
-    // Ko'rinadigan (chegirmali) narx farqini gross narxga aylantiramiz
+    // Ko'rinadigan (chegirmali) narxni gross narxga aylantiramiz
     let grossFactor = 1;
     const percent = getDiscountPercent(pd);
     if (percent > 0) {
@@ -138,7 +184,8 @@ const applyCategoryPriceEdit = (pd, categoryId, categoryName, targetCategoryPric
             grossFactor = Math.max(0.01, 1 - fixedDiscount / allSubtotalBefore);
         }
     }
-    const deltaGross = grossFactor > 0 ? Math.round(displayDelta / grossFactor) : displayDelta;
+    const desiredSubtotal = Math.max(0, Math.round(target / (grossFactor || 1)));
+    const deltaGross = desiredSubtotal - categorySubtotalBefore;
 
     let remaining = deltaGross;
     matchingIndexes.forEach((entryIdx, pos) => {
@@ -262,6 +309,7 @@ router.get('/', auth, doctorOrAdmin, async (req, res) => {
                 isActive: true
             }).sort({ order: 1, createdAt: 1 }).lean();
         }
+        const priceLookup = selectedCategory ? buildCurrentPriceLookup(categoryDiagnoses) : null;
 
         // Filter patient diagnoses relevant to selected category if specified
         const filteredEntries = patientDiagnoses.filter(pd =>
@@ -292,7 +340,12 @@ router.get('/', auth, doctorOrAdmin, async (req, res) => {
                 createdAt: pd.createdAt,
                 referringDoctor: pd.customReferringDoctor || patient.referringDoctor || 'amb',
                 totalPrice: pd.totalAmount || 0,
-                categoryPrice: getCategoryPrice(pd, categoryId, selectedCategory?.name),
+                categoryPrice: getCategoryPrice(
+                    pd,
+                    categoryId,
+                    selectedCategory?.name,
+                    getFallbackCategorySubtotal(pd, priceLookup, categoryId, selectedCategory?.name)
+                ),
                 results: resultValues,
                 customValues: pd.journalCustomValues || {},
                 hasResults: isResultConfirmed(pd.results)
@@ -398,7 +451,17 @@ router.put('/entry/:id', auth, doctorOrAdmin, async (req, res) => {
 
         if (totalPrice !== undefined) {
             const selectedCategory = categoryId ? await Category.findById(categoryId).lean() : null;
-            applyCategoryPriceEdit(pd, categoryId, selectedCategory?.name, totalPrice);
+            let fallbackSubtotal = 0;
+            if (categoryId) {
+                const catDiagnoses = await Diagnosis.find({ category: categoryId, isActive: true }).lean();
+                fallbackSubtotal = getFallbackCategorySubtotal(
+                    pd,
+                    buildCurrentPriceLookup(catDiagnoses),
+                    categoryId,
+                    selectedCategory?.name
+                );
+            }
+            applyCategoryPriceEdit(pd, categoryId, selectedCategory?.name, totalPrice, fallbackSubtotal);
         }
 
         if (results && typeof results === 'object') {
