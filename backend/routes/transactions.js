@@ -156,9 +156,9 @@ function deduplicateTransactions(transactions) {
 
 // To'liq sinxronizatsiya og'ir (butun bazani skanlaydi). Yangi/o'zgargan analizlar uchun
 // Transaction darhol syncDiagnosisTransaction orqali yoziladi, shuning uchun bu to'liq
-// tekshiruvni har so'rovda emas, balki daqiqada bir martadan ko'p bo'lmagan holda bajaramiz.
+// tekshiruvni har so'rovda emas, balki soatiga bir martadan ko'p bo'lmagan holda bajaramiz.
 let accountingSyncLastRun = 0;
-const ACCOUNTING_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const ACCOUNTING_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 
 async function ensureAccountingSync(creatorId = null) {
     if (accountingSyncPromise) return accountingSyncPromise;
