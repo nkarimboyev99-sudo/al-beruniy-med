@@ -768,3 +768,4 @@ router.get('/:id/results', auth, doctorOrAdmin, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.syncDiagnosisTransaction = syncDiagnosisTransaction;

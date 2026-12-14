@@ -139,7 +139,7 @@ function Journal() {
         setEditingRowId(patient._id)
         setEditForm({
             referringDoctor: patient.referringDoctor || 'amb',
-            totalPrice: patient.totalPrice || 0,
+            totalPrice: patient.categoryPrice ?? patient.totalPrice ?? 0,
             results: { ...(patient.results || {}) },
             customValues: { ...(patient.customValues || {}) }
         })
@@ -160,7 +160,7 @@ function Journal() {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${token}`
                 },
-                body: JSON.stringify(editForm)
+                body: JSON.stringify({ ...editForm, categoryId: activeCategory })
             })
 
             if (res.ok) {
@@ -242,7 +242,7 @@ function Journal() {
             row[t.name] = getResultForTest(p, t)
         })
 
-        row['Narxi (so\'m)'] = Number(p.totalPrice || 0)
+        row['Narxi (so\'m)'] = Number(p.categoryPrice ?? p.totalPrice ?? 0)
         return row
     })
 
@@ -571,7 +571,7 @@ function Journal() {
                                                         })}
                                                     />
                                                 ) : (
-                                                    <span>{Number(patient.totalPrice || 0).toLocaleString()} so'm</span>
+                                                    <span>{Number(patient.categoryPrice ?? patient.totalPrice ?? 0).toLocaleString()} so'm</span>
                                                 )}
                                             </td>
 

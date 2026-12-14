@@ -5,6 +5,8 @@ const Patient = require('../models/Patient');
 const Category = require('../models/Category');
 const Diagnosis = require('../models/Diagnosis');
 const { auth, doctorOrAdmin } = require('../middleware/auth');
+const { getDiagnosisPaymentAmount, getDiagnosisSubtotal } = require('../utils/finance');
+const { syncDiagnosisTransaction } = require('./patientDiagnoses');
 
 const normalizeText = (value) => (value || '').toString().trim().toLowerCase();
 const toId = (value) => {
@@ -48,6 +50,89 @@ const entryMatchesCategory = (pd, categoryId, categoryName) => {
 const addResultValue = (target, key, value) => {
     if (!key || value === undefined || value === null || value === '') return;
     target[key] = value;
+};
+
+// Narx faqat tanlangan kategoriya (analiz turi) bo'yicha hisoblanadi.
+// Bitta PatientDiagnosis bir nechta kategoriyadagi analizlarni o'z ichiga olishi mumkin;
+// Jurnalda har bir tabda umumiy summa emas, faqat shu tabga tegishli qismi ko'rinadi.
+// Chegirma kategoriyalar bo'yicha proportsional bo'linadi, shuning uchun tablar
+// yig'indisi chekdagi umumiy to'lovga teng bo'lib qoladi.
+const toMoneyNumber = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+};
+
+const priceMatchesCategory = (dp, categoryId, categoryName) => {
+    if (!categoryId) return true;
+    return (dp.categoryId && toId(dp.categoryId) === categoryId) ||
+        (dp.categoryName && normalizeText(dp.categoryName) === normalizeText(categoryName));
+};
+
+const getCategorySubtotal = (pd, categoryId, categoryName) => {
+    const prices = Array.isArray(pd.diagnosisPrices) ? pd.diagnosisPrices : [];
+    return prices
+        .filter(dp => priceMatchesCategory(dp, categoryId, categoryName))
+        .reduce((sum, dp) => sum + Math.max(0, toMoneyNumber(dp.price)), 0);
+};
+
+const getCategoryPrice = (pd, categoryId, categoryName) => {
+    const payable = getDiagnosisPaymentAmount(pd);
+    if (!categoryId) return payable;
+
+    const allSubtotal = getDiagnosisSubtotal(pd);
+    const categorySubtotal = getCategorySubtotal(pd, categoryId, categoryName);
+
+    // Narxlar bo'linmasi bo'lmagan eski yozuvlarda bo'lishning iloji yo'q — jami summa qoladi
+    if (allSubtotal <= 0 || categorySubtotal <= 0) return payable;
+    if (payable <= 0) return categorySubtotal;
+
+    return Math.round(payable * categorySubtotal / allSubtotal);
+};
+
+// Jurnalda bitta tab narxi tahrirlanganda faqat shu kategoriyaga tegishli
+// diagnosisPrices yozuvlari o'zgartiriladi, umumiy summa farq miqdoriga yangilanadi.
+const applyCategoryPriceEdit = (pd, categoryId, categoryName, targetCategoryPrice) => {
+    const target = Math.max(0, toMoneyNumber(targetCategoryPrice));
+    const priceEntries = Array.isArray(pd.diagnosisPrices) ? pd.diagnosisPrices : [];
+    const matchingIndexes = priceEntries
+        .map((dp, idx) => (priceMatchesCategory(dp, categoryId, categoryName) ? idx : -1))
+        .filter(idx => idx >= 0);
+
+    const allSubtotalBefore = getDiagnosisSubtotal(pd);
+    const categorySubtotalBefore = matchingIndexes.reduce(
+        (sum, idx) => sum + Math.max(0, toMoneyNumber(priceEntries[idx].price)), 0
+    );
+
+    // Kategoriya bo'yicha narx bo'linmasi yo'q — eski xatti-harakat (umumiy summani yozish)
+    if (!categoryId || matchingIndexes.length === 0 || allSubtotalBefore <= 0 || categorySubtotalBefore <= 0) {
+        pd.totalAmount = target;
+        return;
+    }
+
+    const payableBefore = getDiagnosisPaymentAmount(pd);
+    const categoryPayableBefore = getCategoryPrice(pd, categoryId, categoryName);
+    const deltaPayable = target - categoryPayableBefore;
+    if (deltaPayable === 0) return;
+
+    const effectiveDiscountRate = Math.min(0.95, Math.max(0, 1 - (payableBefore / allSubtotalBefore)));
+    const deltaGross = Math.round(deltaPayable / (1 - effectiveDiscountRate));
+
+    let remainingGross = deltaGross;
+    matchingIndexes.forEach((entryIdx, pos) => {
+        const entry = priceEntries[entryIdx];
+        const currentPrice = Math.max(0, toMoneyNumber(entry.price));
+        let share;
+        if (pos === matchingIndexes.length - 1) {
+            share = remainingGross;
+        } else {
+            share = Math.round(deltaGross * currentPrice / categorySubtotalBefore);
+            remainingGross -= share;
+        }
+        entry.price = Math.max(0, currentPrice + share);
+    });
+
+    pd.totalAmount = Math.max(0, payableBefore + deltaPayable);
+    pd.markModified('diagnosisPrices');
 };
 
 const extractResultValues = (pd, categoryId, categoryName) => {
@@ -181,6 +266,7 @@ router.get('/', auth, doctorOrAdmin, async (req, res) => {
                 createdAt: pd.createdAt,
                 referringDoctor: pd.customReferringDoctor || patient.referringDoctor || 'amb',
                 totalPrice: pd.totalAmount || 0,
+                categoryPrice: getCategoryPrice(pd, categoryId, selectedCategory?.name),
                 results: resultValues,
                 customValues: pd.journalCustomValues || {},
                 hasResults: isResultConfirmed(pd.results)
@@ -270,7 +356,7 @@ router.post('/entry', auth, doctorOrAdmin, async (req, res) => {
 router.put('/entry/:id', auth, doctorOrAdmin, async (req, res) => {
     try {
         const { id } = req.params;
-        const { referringDoctor, totalPrice, results, customValues } = req.body;
+        const { referringDoctor, totalPrice, categoryId, results, customValues } = req.body;
 
         const pd = await PatientDiagnosis.findById(id);
         if (!pd) {
@@ -285,7 +371,8 @@ router.put('/entry/:id', auth, doctorOrAdmin, async (req, res) => {
         }
 
         if (totalPrice !== undefined) {
-            pd.totalAmount = Number(totalPrice) || 0;
+            const selectedCategory = categoryId ? await Category.findById(categoryId).lean() : null;
+            applyCategoryPriceEdit(pd, categoryId, selectedCategory?.name, totalPrice);
         }
 
         if (results && typeof results === 'object') {
@@ -303,6 +390,12 @@ router.put('/entry/:id', auth, doctorOrAdmin, async (req, res) => {
         }
 
         await pd.save();
+
+        // Narx tahriri Hisob-kitobdagi moliya yozuviga ham darhol sinxronlanadi
+        if (totalPrice !== undefined) {
+            await syncDiagnosisTransaction(pd, req.user._id);
+        }
+
         res.json({ success: true, message: 'Jurnal yozuvi yangilandi', entry: pd });
     } catch (error) {
         console.error('Error updating journal entry:', error);
