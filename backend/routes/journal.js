@@ -84,9 +84,13 @@ const getCategoryPrice = (pd, categoryId, categoryName) => {
 
     // Narxlar bo'linmasi bo'lmagan eski yozuvlarda bo'lishning iloji yo'q — jami summa qoladi
     if (allSubtotal <= 0 || categorySubtotal <= 0) return payable;
-    if (payable <= 0) return categorySubtotal;
 
-    return Math.round(payable * categorySubtotal / allSubtotal);
+    // Faqat HAQIQIY chegirma (jami analizlar yig'indisidan kichik bo'lsa) proportsional taqsimlanadi.
+    // Jami kattaroq bo'lsa (dorilar yoki boshqa qo'shimchalar), ular analiz narxiga qo'shilmaydi.
+    const discountAmount = Math.max(0, allSubtotal - payable);
+    if (discountAmount <= 0) return categorySubtotal;
+
+    return Math.max(0, categorySubtotal - Math.round(discountAmount * categorySubtotal / allSubtotal));
 };
 
 // Jurnalda bitta tab narxi tahrirlanganda faqat shu kategoriyaga tegishli
