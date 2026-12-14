@@ -157,8 +157,9 @@ async function ensureAccountingSync(creatorId = null) {
     if (accountingSyncPromise) return accountingSyncPromise;
 
     accountingSyncPromise = (async () => {
-        await cleanupDuplicatePatients();
-        await cleanupDuplicateDiagnoses();
+        // DIQQAT: cleanupDuplicatePatients/cleanupDuplicateDiagnoses har bir GET so'rovida
+        // butun bazani skanlab o'chirish/birlashtirish qilardi va hisobotni juda sekinlashtirardi.
+        // Ular endi faqat POST /api/transactions/cleanup-duplicates orqali qo'lda chaqiriladi.
 
         const activePatientIds = await Patient.distinct('_id');
 

@@ -43,62 +43,113 @@ const deduplicatePatients = (patientList) => {
     return result;
 };
 
-// Get all patients
+// Get all patients (ixtiyoriy sahifalash/qidiruv bilan; sahifalanmagan so'rovda eski massiv qaytadi)
 router.get('/', auth, doctorOrAdmin, async (req, res) => {
     try {
-        await backfillTodayDailyNumbers();
-        const patients = await Patient.find({})
+        const usePagination = req.query.page !== undefined || req.query.limit !== undefined;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 25, 1), 200);
+
+        const match = {};
+        const q = (req.query.q || '').toString().trim();
+        if (q) {
+            const rx = new RegExp(escapeRegex(q), 'i');
+            match.$or = [{ fullName: rx }, { phone: rx }, { passportNumber: rx }];
+        }
+
+        const total = await Patient.countDocuments(match);
+
+        let patientQuery = Patient.find(match)
             .populate('registeredBy', 'fullName')
             .populate('diagnoses.diagnosis')
             .populate('diagnoses.medicines')
-            .sort({ createdAt: -1 })
-            .lean();
+            .sort({ createdAt: -1 });
 
-        // PatientDiagnosis kolleksiyasidan har bir bemor uchun analiz holatini olish
-        const allDiagnoses = await PatientDiagnosis.find({ isActive: true })
-            .select('patient results.savedAt results.isConfirmed createdAt dailyNumber')
-            .lean();
+        if (usePagination) {
+            patientQuery = patientQuery.skip((page - 1) * limit).limit(limit);
+        }
+
+        const patients = await patientQuery.lean();
+
+        // Faqat joriy natijadagi bemorlar uchun analiz holatini aggreksiya orqali hisoblash (tez, kam xotira)
+        const patientIds = patients.map(p => p._id);
+        let statsAgg = [];
+        if (patientIds.length > 0) {
+            statsAgg = await PatientDiagnosis.aggregate([
+                { $match: { isActive: true, patient: { $in: patientIds } } },
+                {
+                    $group: {
+                        _id: '$patient',
+                        total: { $sum: 1 },
+                        confirmed: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $or: [
+                                            { $eq: ['$results.isConfirmed', true] },
+                                            {
+                                                $and: [
+                                                    { $eq: [{ $ifNull: ['$results.isConfirmed', 'MISSING'] }, 'MISSING'] },
+                                                    { $ne: [{ $ifNull: ['$results.savedAt', null] }, null] }
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        latest: { $max: '$createdAt' },
+                        anyDailyNumber: { $max: '$dailyNumber' }
+                    }
+                }
+            ]);
+        }
 
         const diagnosisMap = {};
-        allDiagnoses.forEach(d => {
-            if (!d || !d.patient) return;
-            const pid = d.patient.toString();
-            if (!diagnosisMap[pid]) diagnosisMap[pid] = [];
-            diagnosisMap[pid].push({
-                hasSavedResults: isResultConfirmed(d.results),
-                createdAt: d.createdAt,
-                dailyNumber: d.dailyNumber
-            });
+        statsAgg.forEach(s => {
+            if (!s || !s._id) return;
+            const totalDiag = s.total || 0;
+            const confirmed = s.confirmed || 0;
+            diagnosisMap[s._id.toString()] = {
+                count: totalDiag,
+                allSaved: totalDiag > 0 && confirmed === totalDiag,
+                hasUnsaved: totalDiag > 0 && confirmed < totalDiag,
+                latest: s.latest || null,
+                dailyNumber: s.anyDailyNumber
+            };
         });
 
         const result = patients.map(p => {
             const pObj = { ...p };
             const pid = p._id ? p._id.toString() : '';
-            const diags = diagnosisMap[pid] || [];
-            pObj.diagnosisCount = diags.length;
-            pObj.allResultsSaved = diags.length > 0 && diags.every(d => d.hasSavedResults);
-            pObj.hasUnsavedResults = diags.length > 0 && diags.some(d => !d.hasSavedResults);
-            // Eng oxirgi diagnosis sanasini hisoblash (PatientDiagnosis createdAt dan)
-            if (diags.length > 0) {
-                let maxDt = 0;
-                let latestDiag = null;
-                diags.forEach(d => {
-                    const dt = d.createdAt ? new Date(d.createdAt).getTime() : 0;
-                    if (dt >= maxDt) {
-                        maxDt = dt;
-                        latestDiag = d;
-                    }
-                });
-                if (maxDt > 0) {
-                    pObj.latestDiagnosisDate = new Date(maxDt);
-                }
+            const stat = diagnosisMap[pid] || { count: 0, allSaved: false, hasUnsaved: false, latest: null, dailyNumber: undefined };
+            pObj.diagnosisCount = stat.count;
+            pObj.allResultsSaved = stat.allSaved;
+            pObj.hasUnsavedResults = stat.hasUnsaved;
+            if (stat.latest) {
+                pObj.latestDiagnosisDate = stat.latest;
             }
-            pObj.dailyNumber = p.dailyNumber || (diags.length > 0 ? (diags.find(d => d.dailyNumber)?.dailyNumber) : undefined);
+            pObj.dailyNumber = p.dailyNumber || stat.dailyNumber;
             return pObj;
         });
 
+        if (usePagination) {
+            return res.json({
+                patients: deduplicatePatients(result),
+                pagination: {
+                    page,
+                    limit,
+                    total,
+                    pages: Math.ceil(total / limit) || 1
+                }
+            });
+        }
+
         res.json(deduplicatePatients(result));
     } catch (error) {
+        console.error('Error fetching patients:', error);
         res.status(500).json({ message: 'Server xatosi' });
     }
 });
@@ -128,7 +179,6 @@ router.get('/search/autocomplete', auth, doctorOrAdmin, async (req, res) => {
 // Get single patient
 router.get('/:id', auth, doctorOrAdmin, async (req, res) => {
     try {
-        await backfillTodayDailyNumbers();
         const patient = await Patient.findById(req.params.id)
             .populate('registeredBy', 'fullName')
             .populate('diagnoses.diagnosis')

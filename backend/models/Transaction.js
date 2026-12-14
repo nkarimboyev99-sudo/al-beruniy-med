@@ -54,4 +54,10 @@ const transactionSchema = new mongoose.Schema({
     timestamps: true
 });
 
+// Tezlik uchun indekslar (ma'lumotni o'zgartirmaydi, faqat qidiruvni tezlashtiradi)
+transactionSchema.index({ patient: 1 });
+transactionSchema.index({ patientDiagnosis: 1 });
+transactionSchema.index({ date: -1 });
+transactionSchema.index({ type: 1 });
+
 module.exports = mongoose.model('Transaction', transactionSchema);

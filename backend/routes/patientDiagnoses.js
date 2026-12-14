@@ -494,7 +494,6 @@ async function syncDiagnosisTransaction(patientDiagnosis, userId) {
 // Get current doctor's own diagnoses
 router.get('/my', auth, doctorOrAdmin, async (req, res) => {
     try {
-        await backfillTodayDailyNumbers();
         const diagnoses = await PatientDiagnosis.find({
             doctor: req.user._id,
             isActive: true
@@ -516,7 +515,6 @@ router.get('/my', auth, doctorOrAdmin, async (req, res) => {
 // Get all diagnoses for a specific patient
 router.get('/patient/:patientId', auth, doctorOrAdmin, async (req, res) => {
     try {
-        await backfillTodayDailyNumbers();
         const filter = { patient: req.params.patientId, isActive: true };
         const diagnoses = await PatientDiagnosis.find(filter)
             .populate({ path: 'diagnosis', populate: { path: 'category', select: 'name price' } })

@@ -113,4 +113,10 @@ const patientDiagnosisSchema = new mongoose.Schema({
     timestamps: true
 });
 
+// Tezlik uchun indekslar (ma'lumotni o'zgartirmaydi, faqat qidiruvni tezlashtiradi)
+patientDiagnosisSchema.index({ patient: 1, isActive: 1 });
+patientDiagnosisSchema.index({ doctor: 1, isActive: 1 });
+patientDiagnosisSchema.index({ createdAt: -1 });
+patientDiagnosisSchema.index({ dailyNumber: -1 });
+
 module.exports = mongoose.model('PatientDiagnosis', patientDiagnosisSchema);

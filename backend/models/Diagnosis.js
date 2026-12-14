@@ -47,4 +47,10 @@ const diagnosisSchema = new mongoose.Schema({
     timestamps: true
 });
 
+// Tezlik uchun indekslar (ma'lumotni o'zgartirmaydi, faqat qidiruvni tezlashtiradi)
+diagnosisSchema.index({ category: 1, isActive: 1 });
+diagnosisSchema.index({ name: 1 });
+diagnosisSchema.index({ code: 1 });
+diagnosisSchema.index({ isActive: 1, order: 1 });
+
 module.exports = mongoose.model('Diagnosis', diagnosisSchema);

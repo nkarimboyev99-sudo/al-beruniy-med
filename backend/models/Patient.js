@@ -83,4 +83,11 @@ const patientSchema = new mongoose.Schema({
     timestamps: true
 });
 
+// Tezlik uchun indekslar (ma'lumotni o'zgartirmaydi, faqat qidiruvni tezlashtiradi)
+patientSchema.index({ fullName: 1 });
+patientSchema.index({ phone: 1 });
+patientSchema.index({ dailyNumber: -1 });
+patientSchema.index({ registeredBy: 1 });
+patientSchema.index({ createdAt: -1 });
+
 module.exports = mongoose.model('Patient', patientSchema);
