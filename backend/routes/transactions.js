@@ -556,47 +556,60 @@ async function collectDuplicateDiagnoses(maxSpanMinutesInput) {
     const groupsOut = [];
     const skippedGroups = [];
     const duplicateIds = [];
+    const deactivateIds = [];
 
     candidates.forEach(({ sorted, spanMs }) => {
         const copies = sorted.map(d => {
             const results = resultsMap.get(String(d._id)) || null;
-            return { doc: d, results, fingerprint: resultsFingerprint(results) };
+            return {
+                doc: d,
+                results,
+                fingerprint: resultsFingerprint(results),
+                rowCount: results && Array.isArray(results.rows) ? results.rows.length : 0
+            };
         });
 
         const withResults = copies.filter(c => c.fingerprint);
-        // Natijalar bir nechta nusxada bo'lsa, ular bir xilmi tekshiramiz.
-        // Bir xil bo'lsa — xavfsiz, bittasini qoldirib qolganini nofaol qilish mumkin.
-        // Farq qilsa — natijani yo'qotmaslik uchun guruhga tegilmaydi.
-        if (withResults.length > 1) {
+        let resultsMode = 'none';
+        if (withResults.length === 1) {
+            resultsMode = 'single';
+        } else if (withResults.length > 1) {
             const uniqueFingerprints = new Set(withResults.map(c => c.fingerprint));
-            if (uniqueFingerprints.size > 1) {
-                skippedGroups.push({
-                    patient: String(sorted[0].patient),
-                    diagnosisName: sorted[0].diagnosisName || '',
-                    amount: Number(sorted[0].totalAmount) || 0,
-                    day: dupDayKey(sorted[0].createdAt),
-                    count: sorted.length,
-                    reason: 'nusxalardagi natijalar bir xil emas'
-                });
-                return;
-            }
+            resultsMode = uniqueFingerprints.size === 1 ? 'identical' : 'different';
         }
 
+        // Qoldiriladigan nusxa: natijasi bor, tasdiqlangan, eng to'liq (ko'p qatorli), keyin eng eski
+        const rank = (c) => [
+            c.fingerprint ? 0 : 1,
+            c.results && c.results.isConfirmed === true ? 0 : 1,
+            -c.rowCount,
+            new Date(c.doc.createdAt || 0).getTime()
+        ];
         let keeper;
-        let resultsMode = 'none';
-        if (withResults.length === 0) {
+        if (resultsMode === 'none') {
             keeper = copies[0];
-        } else if (withResults.length === 1) {
+        } else if (resultsMode === 'single') {
             keeper = withResults[0];
-            resultsMode = 'single';
         } else {
-            // Hammasida natija bor va natijalar bir xil — tasdiqlanganini yoki eng eskisini qoldiramiz
-            keeper = withResults.find(c => c.results && c.results.isConfirmed === true) || withResults[0];
-            resultsMode = 'identical';
+            keeper = [...copies].sort((a, b) => {
+                const ra = rank(a);
+                const rb = rank(b);
+                for (let i = 0; i < ra.length; i += 1) {
+                    if (ra[i] !== rb[i]) return ra[i] - rb[i];
+                }
+                return 0;
+            })[0];
         }
 
         const duplicates = copies.filter(c => String(c.doc._id) !== String(keeper.doc._id));
+        // Moliyaviy dublikat: ortiqcha nusxalarning yozuvlari har holatda hisobotdan chiqariladi
         duplicates.forEach(c => duplicateIds.push(c.doc._id));
+        // Analizning o'zini faqat natijalar yo'qolmaydigan holatda nofaol qilamiz.
+        // Natijalar har xil bo'lsa (resultsMode='different') analizlar O'CHIRILMAYDI/nofaol qilinmaydi.
+        const deactivate = resultsMode !== 'different';
+        if (deactivate) {
+            duplicates.forEach(c => deactivateIds.push(c.doc._id));
+        }
 
         groupsOut.push({
             patient: String(keeper.doc.patient),
@@ -607,8 +620,10 @@ async function collectDuplicateDiagnoses(maxSpanMinutesInput) {
             spanSeconds: Math.round(spanMs / 1000),
             keeperId: String(keeper.doc._id),
             keeperHasResults: !!keeper.fingerprint,
+            keeperRowCount: keeper.rowCount,
             resultsMode,
             resultsCopies: withResults.length,
+            deactivateDiagnoses: deactivate,
             duplicateIds: duplicates.map(c => String(c.doc._id))
         });
     });
@@ -636,6 +651,7 @@ async function collectDuplicateDiagnoses(maxSpanMinutesInput) {
         groupsCount: groupsOut.length,
         skippedGroups,
         duplicateIds,
+        deactivateIds,
         groups: groupsOut,
         txStats,
         expectedExcludedSum
@@ -655,12 +671,14 @@ function formatDuplicateReport(data) {
             spanSeconds: g.spanSeconds,
             keeperId: g.keeperId,
             keeperHasResults: g.keeperHasResults,
+            keeperRowCount: g.keeperRowCount,
             resultsMode: g.resultsMode,
             resultsCopies: g.resultsCopies,
+            deactivateDiagnoses: g.deactivateDiagnoses,
             duplicateIdsCount: g.duplicateIds.length
         }));
 
-    const resultsSummary = { none: 0, single: 0, identical: 0 };
+    const resultsSummary = { none: 0, single: 0, identical: 0, different: 0 };
     data.groups.forEach(g => {
         if (resultsSummary[g.resultsMode] !== undefined) resultsSummary[g.resultsMode] += 1;
     });
@@ -673,10 +691,14 @@ function formatDuplicateReport(data) {
         skippedGroupsCount: data.skippedGroups.length,
         skippedGroups: data.skippedGroups.slice(0, 50),
         duplicateRecordsCount: data.duplicateIds.length,
+        diagnosesToDeactivate: data.deactivateIds.length,
         expectedExcludedSum: data.expectedExcludedSum,
         transactionsToExclude: data.txStats.count,
         transactionsExcludedSum: data.txStats.incomeSum,
         resultsSummary,
+        // Rollback uchun to'liq ro'yxat (dry-run natijasini saqlab qo'ysangiz, keyin tiklash mumkin)
+        diagnosisIdsToDeactivate: data.deactivateIds.map(id => String(id)),
+        diagnosisIdsToExcludeTransactions: data.duplicateIds.map(id => String(id)),
         groups
     };
 }
@@ -713,10 +735,13 @@ router.post('/cleanup-duplicate-diagnoses', auth, adminOnly, async (req, res) =>
         }
 
         const now = new Date();
-        const pdResult = await PatientDiagnosis.updateMany(
-            { _id: { $in: data.duplicateIds } },
-            { $set: { isActive: false } }
-        );
+        // Faqat natijasi yo'qolmaydigan (natijalar bir xil yoki bittasida bor) dublikatlarni nofaol qilamiz
+        const pdResult = data.deactivateIds.length > 0
+            ? await PatientDiagnosis.updateMany(
+                { _id: { $in: data.deactivateIds } },
+                { $set: { isActive: false } }
+            )
+            : { modifiedCount: 0 };
 
         // Tranzaksiyalar o'chirilmaydi — excluded belgilanadi va hisobotlarda ko'rinmaydi
         const txResult = await Transaction.updateMany(
@@ -726,13 +751,41 @@ router.post('/cleanup-duplicate-diagnoses', auth, adminOnly, async (req, res) =>
 
         res.json({
             dryRun: false,
-            message: `${pdResult.modifiedCount} ta dublikat analiz nofaol qilindi, ${txResult.modifiedCount} ta moliya yozuvi hisobotdan chiqarildi. Ma'lumot o'chirilmadi.`,
+            message: `${pdResult.modifiedCount} ta dublikat analiz nofaol qilindi, ${txResult.modifiedCount} ta ortiqcha moliya yozuvi hisobotdan chiqarildi. Hech qanday ma'lumot o'chirilmadi.`,
             deactivatedDiagnoses: pdResult.modifiedCount,
             excludedTransactions: txResult.modifiedCount,
+            changedDiagnosisIds: data.deactivateIds.map(id => String(id)),
+            excludedTransactionDiagnosisIds: data.duplicateIds.map(id => String(id)),
             ...report
         });
     } catch (error) {
         console.error('Cleanup duplicate diagnoses error:', error);
+        res.status(500).json({ message: 'Server xatosi' });
+    }
+});
+
+// Tozalashni qaytarish (rollback): nofaol qilingan analizlarni va chiqarilgan yozuvlarni tiklaydi
+router.post('/restore-duplicates', auth, adminOnly, async (req, res) => {
+    try {
+        const ids = Array.isArray(req.body?.diagnosisIds) ? req.body.diagnosisIds : [];
+        if (ids.length === 0) {
+            return res.status(400).json({ message: 'diagnosisIds ro\'yxati kerak' });
+        }
+        const pdResult = await PatientDiagnosis.updateMany(
+            { _id: { $in: ids } },
+            { $set: { isActive: true } }
+        );
+        const txResult = await Transaction.updateMany(
+            { patientDiagnosis: { $in: ids }, excluded: true },
+            { $set: { excluded: false, excludedReason: null, excludedAt: null } }
+        );
+        res.json({
+            message: 'Tiklandi',
+            reactivatedDiagnoses: pdResult.modifiedCount,
+            restoredTransactions: txResult.modifiedCount
+        });
+    } catch (error) {
+        console.error('Restore duplicates error:', error);
         res.status(500).json({ message: 'Server xatosi' });
     }
 });
